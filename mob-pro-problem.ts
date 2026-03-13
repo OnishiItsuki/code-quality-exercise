@@ -1,81 +1,149 @@
-import { db } from './database';
+import { db, type Database, type Plan, type User } from './database';
 
-// プラン情報を取得
-async function getData(id: string) {
-  const val = await db.plans.findOne({ id });
-  if (!val) {
-    return null;
+const TAX_RATE = 1.1;
+const MILLISECONDS_PER_DAY = 1000 * 60 * 60 * 24;
+
+export type PlanChangeErrorCode =
+  | 'USER_NOT_FOUND'
+  | 'CURRENT_PLAN_NOT_FOUND'
+  | 'NEXT_PLAN_NOT_FOUND'
+  | 'PLAN_CHANGE_NOT_ALLOWED';
+
+const PLAN_CHANGE_ERROR_MESSAGES: Record<PlanChangeErrorCode, string> = {
+  USER_NOT_FOUND: 'User was not found.',
+  CURRENT_PLAN_NOT_FOUND: 'Current plan was not found.',
+  NEXT_PLAN_NOT_FOUND: 'Next plan was not found.',
+  PLAN_CHANGE_NOT_ALLOWED: 'The current user and plan are not eligible for a plan change.',
+};
+
+export class PlanChangeError extends Error {
+  constructor(public readonly code: PlanChangeErrorCode) {
+    super(PLAN_CHANGE_ERROR_MESSAGES[code]);
+    this.name = 'PlanChangeError';
   }
-  return val;
 }
 
-// チェック処理
-function check(plan: any, user: any): boolean {
-  // プランが有効期間内か
-  const tmp = new Date();
-  const days = (plan.end.getTime() - tmp.getTime()) / (1000 * 60 * 60 * 24);
-  if (days < 0) return false;
+export interface ChangeUserPlanInput {
+  userId: string;
+  newPlanId: string;
+  option: boolean;
+  flag: boolean;
+}
 
-  // ユーザーのステータス確認
-  if (user.status !== 'active') return false;
+export interface PlanChangeSummary {
+  price: number;
+  flag: boolean;
+  name: string;
+  id: string;
+  option: boolean;
+}
 
-  // 未払いチェック
-  if (user.price > 0) return false;
+export async function getPlanById(
+  database: Database,
+  planId: string
+): Promise<Plan | null> {
+  return database.plans.findOne({ id: planId });
+}
+
+export function canChangeFromCurrentPlan(
+  currentPlan: Plan,
+  user: User,
+  now: Date = new Date()
+): boolean {
+  const remainingDays =
+    (currentPlan.end.getTime() - now.getTime()) / MILLISECONDS_PER_DAY;
+
+  if (remainingDays < 0) {
+    return false;
+  }
+
+  if (user.status !== 'active') {
+    return false;
+  }
+
+  if (user.price > 0) {
+    return false;
+  }
 
   return true;
 }
 
-// プラン変更処理
-async function handle(
+export function calculatePlanChangePrice(
+  currentPlan: Plan,
+  nextPlan: Plan
+): number {
+  const priceDifference = nextPlan.price - currentPlan.price;
+
+  return Math.round(priceDifference * TAX_RATE * 100) / 100;
+}
+
+function buildUpdatedUserRecord(
+  user: User,
+  input: ChangeUserPlanInput,
+  now: Date
+): User {
+  return {
+    ...user,
+    planId: input.newPlanId,
+    updatedAt: now,
+    option: input.option,
+    flag: input.flag,
+  };
+}
+
+function buildPlanChangeSummary(
+  nextPlan: Plan,
+  input: ChangeUserPlanInput,
+  price: number
+): PlanChangeSummary {
+  return {
+    price,
+    flag: input.flag,
+    name: nextPlan.name,
+    id: nextPlan.id,
+    option: input.option,
+  };
+}
+
+export async function changeUserPlan(
+  database: Database,
+  input: ChangeUserPlanInput,
+  now: Date = new Date()
+): Promise<PlanChangeSummary> {
+  const user = await database.users.findOne({ id: input.userId });
+  if (!user) {
+    throw new PlanChangeError('USER_NOT_FOUND');
+  }
+
+  const currentPlan = await getPlanById(database, user.planId);
+  if (!currentPlan) {
+    throw new PlanChangeError('CURRENT_PLAN_NOT_FOUND');
+  }
+
+  const nextPlan = await getPlanById(database, input.newPlanId);
+  if (!nextPlan) {
+    throw new PlanChangeError('NEXT_PLAN_NOT_FOUND');
+  }
+
+  if (!canChangeFromCurrentPlan(currentPlan, user, now)) {
+    throw new PlanChangeError('PLAN_CHANGE_NOT_ALLOWED');
+  }
+
+  const updatedUser = buildUpdatedUserRecord(user, input, now);
+  await database.users.update({ id: input.userId }, updatedUser);
+
+  return buildPlanChangeSummary(
+    nextPlan,
+    input,
+    calculatePlanChangePrice(currentPlan, nextPlan)
+  );
+}
+
+export async function handle(
   userId: string,
   newPlanId: string,
   option: boolean,
   flag: boolean
-) {
-  const user = await db.users.findOne({ id: userId });
-  if (user) {
-    const current = await getData(user.planId);
-    if (current) {
-      const next = await getData(newPlanId);
-      if (next) {
-        if (check(current, user)) {
-          // 金額計算
-          const price = next.price - current.price;
-          const val2 = price * 1.1;
-
-          // 更新
-          await db.users.update(
-            { id: userId },
-            {
-              email: user.email,
-              planId: newPlanId,
-              name: user.name,
-              updatedAt: new Date(),
-              status: user.status,
-              option: option,
-              address: user.address,
-              flag: flag,
-              phone: user.phone,
-            }
-          );
-
-          return {
-            price: val2,
-            flag: flag,
-            name: next.name,
-            id: next.id,
-            option: option,
-          };
-        } else {
-          throw new Error('error');
-        }
-      } else {
-        throw new Error('error');
-      }
-    } else {
-      throw new Error('error');
-    }
-  } else {
-    throw new Error('error');
-  }
+): Promise<PlanChangeSummary> {
+  return changeUserPlan(db, { userId, newPlanId, option, flag });
 }
