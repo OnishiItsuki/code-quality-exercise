@@ -1,81 +1,81 @@
 import { db } from './database';
 
-// プラン情報を取得
-async function getData(id: string) {
-  const val = await db.plans.findOne({ id });
-  if (!val) {
-    return null;
-  }
-  return val;
+interface Plan {
+  id: string;
+  name: string;
+  price: number;
+  end: Date;
 }
 
-// チェック処理
-function check(plan: any, user: any): boolean {
-  // プランが有効期間内か
-  const tmp = new Date();
-  const days = (plan.end.getTime() - tmp.getTime()) / (1000 * 60 * 60 * 24);
-  if (days < 0) return false;
+interface User {
+  id: string;
+  email: string;
+  name: string;
+  planId: string;
+  status: 'active' | 'inactive';
+  address: string;
+  phone: string;
+  outstandingBalance: number;
+}
 
-  // ユーザーのステータス確認
+const TAX_RATE = 1.1;
+
+async function findPlanById(planId: string): Promise<Plan | null> {
+  return await db.plans.findOne({ id: planId });
+}
+
+function isPlanChangeable(plan: Plan, user: User): boolean {
+  const now = new Date();
+  const remainingDays = (plan.end.getTime() - now.getTime()) / (1000 * 60 * 60 * 24);
+  if (remainingDays < 0) return false;
   if (user.status !== 'active') return false;
-
-  // 未払いチェック
-  if (user.price > 0) return false;
-
+  if (user.outstandingBalance > 0) return false;
   return true;
 }
 
-// プラン変更処理
-async function handle(
+async function changePlan(
   userId: string,
   newPlanId: string,
   option: boolean,
   flag: boolean
-) {
+): Promise<{ priceWithTax: number; flag: boolean; name: string; id: string; option: boolean }> {
   const user = await db.users.findOne({ id: userId });
-  if (user) {
-    const current = await getData(user.planId);
-    if (current) {
-      const next = await getData(newPlanId);
-      if (next) {
-        if (check(current, user)) {
-          // 金額計算
-          const price = next.price - current.price;
-          const val2 = price * 1.1;
-
-          // 更新
-          await db.users.update(
-            { id: userId },
-            {
-              email: user.email,
-              planId: newPlanId,
-              name: user.name,
-              updatedAt: new Date(),
-              status: user.status,
-              option: option,
-              address: user.address,
-              flag: flag,
-              phone: user.phone,
-            }
-          );
-
-          return {
-            price: val2,
-            flag: flag,
-            name: next.name,
-            id: next.id,
-            option: option,
-          };
-        } else {
-          throw new Error('error');
-        }
-      } else {
-        throw new Error('error');
-      }
-    } else {
-      throw new Error('error');
-    }
-  } else {
-    throw new Error('error');
+  if (!user) {
+    throw new Error('User not found');
   }
+
+  const currentPlan = await findPlanById(user.planId);
+  if (!currentPlan) {
+    throw new Error('Current plan not found');
+  }
+
+  const newPlan = await findPlanById(newPlanId);
+  if (!newPlan) {
+    throw new Error('New plan not found');
+  }
+
+  if (!isPlanChangeable(currentPlan, user)) {
+    throw new Error('Plan change is not allowed for this user');
+  }
+
+  const priceDifference = newPlan.price - currentPlan.price;
+  const priceWithTax = priceDifference * TAX_RATE;
+
+  await db.users.update(
+    { id: userId },
+    {
+      planId: newPlanId,
+      updatedAt: new Date(),
+      option,
+      flag,
+    }
+  );
+
+  return {
+    priceWithTax,
+    flag,
+    name: newPlan.name,
+    id: newPlan.id,
+    option,
+  };
 }
